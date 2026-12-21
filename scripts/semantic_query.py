@@ -357,6 +357,8 @@ class SemanticQuery:
         if k8s_nodes:
             live = sum(1 for i in k8s_nodes if nodes[i].get("status") not in (None, "Referenced", "Schema"))
             boundary = "live cluster state" if live else "schema/manifest only (no live instances)"
+        elif any(i.startswith(("aws:", "gcp:")) for i in nodes):
+            boundary = "live cloud inventory"
         else:
             boundary = "static AST"
         return "\n".join(
