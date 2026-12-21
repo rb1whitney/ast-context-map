@@ -129,5 +129,33 @@ class BridgeTests(unittest.TestCase):
         )
 
 
+class TerraformReferenceEdgeTests(unittest.TestCase):
+    def test_uses_edges_resolve_full_references_and_never_dangle(self) -> None:
+        main_tf = """
+variable "name" { type = string }
+variable "module" { type = string }
+resource "aws_iam_role" "app" { name = var.name }
+module "net" { source = "./net" }
+resource "aws_iam_policy" "p" {
+  name   = "${var.name}-p"
+  role   = aws_iam_role.app.name
+  vpc    = module.net.vpc_id
+  region = data.aws_region.current.name
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "main.tf").write_text(main_tf, encoding="utf-8")
+            vendored = Path(tmp) / ".terraform" / "modules" / "x"
+            vendored.mkdir(parents=True)
+            (vendored / "main.tf").write_text('variable "vendored_only" {}', encoding="utf-8")
+            graph = gb.to_graphify(gb.GraphBuilder(tmp).build_graph())
+        ids = {n["id"] for n in graph["nodes"]}
+        self.assertNotIn("variable:vendored_only", ids)
+        links = [(e["source"], e["relation"], e["target"]) for e in graph["links"]]
+        self.assertEqual([e for e in links if e[0] not in ids or e[2] not in ids], [])
+        uses = sorted(t for s, r, t in links if r == "uses" and s == "main.tf")
+        self.assertEqual(uses, ["module:net", "resource:aws_iam_role/app", "variable:name"])
+
+
 if __name__ == "__main__":
     unittest.main()

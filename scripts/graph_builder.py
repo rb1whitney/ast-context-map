@@ -24,6 +24,7 @@ SKIP_DIRS = {
     ".venv",
     "venv",
     "node_modules",
+    ".terraform",
     "target",
     "build",
     "dist",
@@ -1149,16 +1150,27 @@ class GraphBuilder:
             self.symbol_table[nid] = {"file": rel, "line": i, "type": "tf_var_binding", "value": val[:200]}
             self._add_edge(nid, f"variable:{key}", "binds-variable", rel)
 
+    _TF_REF = re.compile(r"([A-Za-z_][\w-]*)\.([A-Za-z_][\w-]*)")
+
     def _link_hcl(self, unit: Dict[str, Any]) -> None:
-        content = unit["src"]
+        """File -> variable/module/resource it references. A bare head (`var`, `module`) is not a target."""
+        content, rel = unit["src"], unit["rel"]
         query = self._query("hcl", "(variable_expr (identifier) @usage)")
         for node, tag in query.captures(unit["root"]):
-            try:
-                name = content[node.start_byte : node.end_byte].decode("utf-8")
-                if name in self.symbol_table:
-                    self.edges.append({"from": unit["rel"], "to": name, "type": "uses"})
-            except UnicodeDecodeError:
+            m = self._TF_REF.match(content[node.start_byte : node.start_byte + 200].decode("utf-8", "ignore"))
+            if not m:
                 continue
+            head, first = m.groups()
+            if head in ("var", "module"):
+                target = f"{'variable' if head == 'var' else 'module'}:{first}"
+            elif "_" in head:
+                target = f"resource:{head}/{first}"
+            else:
+                continue
+            if target in self.symbol_table:
+                # the source needs a node of its own, otherwise the edge dangles
+                self.symbol_table.setdefault(rel, {"file": rel, "line": 1, "type": "tf_file"})
+                self._add_edge(rel, target, "uses", rel)
 
 
 def render_catalog(graph: Dict[str, Any]) -> Dict[str, str]:
