@@ -79,6 +79,15 @@ python3 scripts/k8s_graphify_extract.py --live-k8s examples/k8s-sample/live-k8s.
 
 Prints `Generated Kubernetes knowledge graph: 3 nodes, 1 links.` The graph is Graphify `node_link` JSON.
 
+### Cloud inventory
+
+```bash
+python3 scripts/aws_catalog.py --region <region> --profile <profile> --merge-with k8s-graph.json --out aws-graph.json
+python3 scripts/gcp_catalog.py --project <project_id> --include-iam --merge-with k8s-graph.json --out gcp-graph.json
+```
+
+Both call the vendor CLI with your own credentials. AWS covers one region plus IAM, for the services listed in the script; calls that are denied are reported as `INCOMPLETE` and the exit code is 1. `--input` reads a saved snapshot instead of the live API.
+
 ## Graph of graphs (many repositories)
 
 `scripts/graph_of_graphs.py` builds a small, drillable index over many per-repository graphs (Graphify `node_link` JSON). Levels are repositories, then communities, then symbols. Every view takes `--limit` and ends with the command that goes one level deeper.
@@ -137,6 +146,7 @@ On dagger the file list it prints, scored against a javac-style reference with n
 - A `Secret` object that arrives in an offline snapshot becomes a node (existence only). Its data and any `env` literals are stripped. A test asserts the values do not appear in the output.
 - Output is written atomically at mode `0600`. The write is refused if a secret-shaped value survives (`SecretLeakError`).
 - `*prod*` kubectl contexts are refused unless `--allow-prod-read` is passed.
+- AWS calls are limited to an allowlist: `describe-*`, `list-*`, caller identity and IAM policy documents. Secret values are never requested. The graphs do contain account or project ids, resource names and IAM principals, so treat them as private.
 - Vault lint and drift are read-only. With `--live-vault` the tool needs no Vault token. It never decrypts Transit ciphertext. Live Vault mode (no snapshot) calls the `vault` CLI with your own token for `list` and `read` only.
 
 ## What is in the box
@@ -149,6 +159,7 @@ On dagger the file list it prints, scored against a javac-style reference with n
 | `scripts/well_architected_audit.py`, `rules/`, `resources/` | ast-grep rule packs and a six-pillar structural audit |
 | `scripts/state_graph.py` | Infrastructure-as-code vs live Kubernetes/Vault drift graph |
 | `scripts/k8s_graphify_extract.py`, `k8s_catalog.py` | Secret-redacted Kubernetes/Crossplane/Terraform topology graph |
+| `scripts/aws_catalog.py`, `gcp_catalog.py` | Read-only AWS and GCP inventory graphs that merge with the Kubernetes graph |
 | `scripts/graph_registry.py` | Publish a graph per commit and query it without a checkout |
 | `SKILL.md`, `skills/graphify/SKILL.md` | Agent Skill docs for the two entry points |
 
