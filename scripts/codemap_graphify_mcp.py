@@ -26,6 +26,20 @@ import semantic_query as sq  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from safe_io import clean_text, clean_tree, inside  # noqa: E402
+from safe_parse import parse_is_safe  # noqa: E402
+
+TOOL_TIMEOUT = 300  # seconds; a stuck child must not hang the server
+MAX_AST_DEPTH = 1000
+
+
+def _check_depth(root: Any) -> None:
+    """Formatting a very deep tree overflows the C stack and takes the server down, so measure it first."""
+    level, depth = [root], 0
+    while level:
+        depth += 1
+        if depth > MAX_AST_DEPTH:
+            raise ValueError(f"snippet is nested more than {MAX_AST_DEPTH} levels deep")
+        level = [c for n in level for c in n.children]
 
 
 def _sexp(node: Any) -> str:
@@ -273,7 +287,7 @@ class CodeMapGraphifyMCP:
             cmd += ["--k8s", *[self._confine(d) for d in arguments["k8s_dirs"]]]
             cmd += ["--live-k8s", self._confine(arguments["live_k8s"])]
             cmd += ["--format", arguments.get("format", "json")]
-            res = subprocess.run(cmd, capture_output=True, text=True)
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=TOOL_TIMEOUT)
             if res.returncode != 0:
                 return {"error": res.stderr.strip()[-2000:]}
             return json.loads(res.stdout)
@@ -290,10 +304,10 @@ class CodeMapGraphifyMCP:
                     raise ValueError("graph_k8s_extract needs live_k8s or cache_dir (MCP never queries a cluster)")
                 if arguments.get("catalog"):
                     cmd += ["--catalog", self._confine(arguments["catalog"])]
-                res = subprocess.run(cmd, capture_output=True, text=True)
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=TOOL_TIMEOUT)
                 if res.returncode != 0:
                     return {"error": (res.stderr or res.stdout).strip()[-2000:]}
-                self.graph = json.loads(out.read_text(encoding="utf-8"))
+                self.graph = clean_tree(json.loads(out.read_text(encoding="utf-8")))
             return {
                 "nodes": len(self.graph.get("nodes", [])),
                 "links": len(self.graph.get("links", [])),
@@ -311,7 +325,10 @@ class CodeMapGraphifyMCP:
             lang = arguments["language"]
             code = arguments["code"]
             parser = get_parser(lang)
+            if not parse_is_safe(lang, code.encode("utf-8")):
+                raise ValueError("the parser cannot handle this snippet")
             root = parser.parse(code.encode("utf-8")).root_node
+            _check_depth(root)
             return {
                 "language": lang,
                 "sexp": _sexp(root),
@@ -327,10 +344,13 @@ class CodeMapGraphifyMCP:
                 src_file = root / f"snippet{ext}"
                 rule_file.write_text(arguments["rule_yaml"], encoding="utf-8")
                 src_file.write_text(arguments["code"], encoding="utf-8")
+                # run outside the project: older ast-grep loads native libraries named by an sgconfig.yml it finds
                 res = subprocess.run(
                     ["ast-grep", "scan", "--json", "-r", str(rule_file), str(src_file)],
                     capture_output=True,
                     text=True,
+                    cwd=d,
+                    timeout=TOOL_TIMEOUT,
                 )
                 if res.returncode != 0 and not res.stdout.strip():
                     return {"matches": [], "count": 0, "error": res.stderr.strip()}
@@ -352,6 +372,8 @@ class CodeMapGraphifyMCP:
         raise ValueError(f"Unknown MCP tool: {name}")
 
     def handle_rpc(self, req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if not isinstance(req, dict):
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "request must be an object"}}
         method = req.get("method", "")
         req_id = req.get("id")
         params = req.get("params") or {}
@@ -399,7 +421,7 @@ def main() -> None:
             continue
         try:
             payload = json.loads(line)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             err_resp = {
                 "jsonrpc": "2.0",
                 "id": None,

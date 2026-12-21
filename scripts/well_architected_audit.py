@@ -23,7 +23,7 @@ import graph_builder as gb  # noqa: E402
 import local_extract as le  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from safe_io import AST_GREP_SCAN_ALL, git_argv, has_local_filters, md_cell  # noqa: E402
+from safe_io import AST_GREP_SCAN_ALL, git_argv, git_env, has_local_filters, md_cell, write_atomic  # noqa: E402
 
 PILLAR_NAMES: Dict[str, str] = {
     "SEC": "Security",
@@ -229,8 +229,8 @@ def evaluate_markdown_policies(target_dir: str, policies_dir: str) -> List[Dict[
             if pol.get("constraints"):
                 rule_doc["constraints"] = pol["constraints"]
             by_lang_docs.setdefault(pol["language"], []).append(rule_doc)
-        for lang, docs in by_lang_docs.items():
-            (rules_sub / f"{lang}.yml").write_text(yaml.safe_dump_all(docs, sort_keys=False), encoding="utf-8")
+        for i, docs in enumerate(by_lang_docs.values()):  # policy text must not choose a path
+            (rules_sub / f"{i}.yml").write_text(yaml.safe_dump_all(docs, sort_keys=False), encoding="utf-8")
         sg_cfg = troot / "sgconfig.yml"
         sg_cfg.write_text("ruleDirs:\n  - rules\n", encoding="utf-8")
         proc = subprocess.run(
@@ -584,7 +584,10 @@ def main() -> None:
             sys.stderr.write("refusing git diff: this checkout configures filter programs; use --diff-file\n")
             sys.exit(1)
         res = subprocess.run(
-            [*git_argv(args.dir), "diff", "--no-ext-diff", "--no-textconv", "HEAD"], capture_output=True, text=True
+            [*git_argv(args.dir), "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "HEAD"],
+            capture_output=True,
+            text=True,
+            env=git_env(),
         )
         if res.returncode != 0:
             sys.stderr.write(f"Error running git diff in {args.dir}: {res.stderr}\n")
@@ -594,7 +597,7 @@ def main() -> None:
     report = audit_directory(args.dir, diff_text=diff_text, policies_dir=args.policies)
     output = json.dumps(report, indent=2) if args.format == "json" else render_well_architected_markdown(report)
     if args.out:
-        Path(args.out).write_text(output, encoding="utf-8")
+        write_atomic(args.out, output)
     else:
         sys.stdout.write(output)
 

@@ -22,16 +22,18 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from safe_io import readable, write_atomic  # noqa: E402
+from safe_io import clean_tree, has_secret_value, readable, write_atomic, yaml_documents  # noqa: E402
 
 REDACTED = "[REDACTED]"
 
 SENSITIVE_KEY_PATTERN = re.compile(r"(?i)(password|passwd|token|apikey|api_key|secret|credential|private_?key|auth)")
-BASE64_PATTERN = re.compile(r"^[A-Za-z0-9+/]{40,}={0,2}$")
+# a digit and a capital are required, so a long lower-case path such as a secret's name is not taken for a secret
+BASE64_PATTERN = re.compile(r"^(?=[^\d]*\d)(?=[^A-Z]*[A-Z])[A-Za-z0-9+/]{40,}={0,2}$")
+TOKEN_PATTERN = re.compile(r"\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_\w{30,}|://[^/\s:@]+:[^/\s@]+@")
 HEX_HASH_PATTERN = re.compile(r"^[0-9a-fA-F]{40,64}$")
 PEM_PATTERN = re.compile(r"-----BEGIN [A-Z ]+KEY-----")
 JWT_PATTERN = re.compile(r"^eyJ[A-Za-z0-9-_]+\.eyJ[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+$")
-URL_CREDS_PATTERN = re.compile(r"(https?://)([^:]+):([^@]+)@")
+URL_CREDS_PATTERN = re.compile(r"(?i)([a-z][a-z0-9+.\-]{0,30}://)[^\s:@/]{0,256}:[^\s@]{1,512}@")
 
 
 def sanitize_url(url: str) -> str:
@@ -96,14 +98,22 @@ def redact(val: Any, parent_key: str = "") -> Any:
         return res
 
     elif isinstance(val, list):
-        return [redact(item, parent_key) for item in val]
+        out = []
+        for i, item in enumerate(val):
+            flag = val[i - 1] if i else None  # `--password`, `value` as two arguments
+            after_flag = isinstance(flag, str) and flag.startswith("-") and "=" not in flag
+            secret_arg = after_flag and isinstance(item, str) and SENSITIVE_KEY_PATTERN.search(flag)
+            out.append(REDACTED if secret_arg and not item.startswith("-") else redact(item, parent_key))
+        return out
 
     elif isinstance(val, (str, int, float, bool)):
         if parent_key and SENSITIVE_KEY_PATTERN.search(parent_key):
             if not (parent_key.endswith("Ref") or parent_key.endswith("Name")):
                 return REDACTED
         if isinstance(val, str) and URL_CREDS_PATTERN.search(val):
-            return sanitize_url(val)
+            val = sanitize_url(val)
+        if isinstance(val, str) and has_secret_value(val):
+            return REDACTED
         return val
 
     return val
@@ -135,6 +145,8 @@ def scan_for_secrets(val: Any, path: str = "", parent_key: str = "") -> List[str
             leaks.append(f"Sensitive key '{path}' contains live value")
         elif PEM_PATTERN.search(val):
             leaks.append(f"PEM certificate/key detected at '{path}'")
+        elif TOKEN_PATTERN.search(val):
+            leaks.append(f"Credential detected at '{path}'")
         elif JWT_PATTERN.match(val):
             leaks.append(f"JWT token detected at '{path}'")
         elif (
@@ -198,6 +210,7 @@ from k8s_catalog import (  # noqa: E402
 
 def write_graph_atomic(path: Path, data: Dict[str, Any]) -> None:
     """Writes graph JSON atomically with mode 0600 after verifying zero secret leaks."""
+    data = clean_tree(data)
     leaks = scan_for_secrets(data)
     if leaks:
         raise SecretLeakError(f"refusing to write graph; secret-shaped values at: {leaks[:5]}")
@@ -296,16 +309,52 @@ def fetch_cluster_resources(
             elif "kind" in data and "metadata" in data:
                 raw_objects.append(data)
 
-    clean_objects = []
-    for obj in raw_objects:
-        redacted_obj = redact(obj)
-        leaks = scan_for_secrets(redacted_obj)
-        if leaks:
-            print(f"Warning: Redaction scan flagged object {redacted_obj.get('kind')}: {leaks}", file=sys.stderr)
-            continue
-        clean_objects.append(redacted_obj)
+    return usable_objects(raw_objects)
 
-    return clean_objects
+
+def _check_shape(obj: Dict[str, Any]) -> None:
+    """Raise on field types the graph builder compares across objects, which building one alone does not reveal."""
+
+    def mapping(value: Any) -> Dict[str, Any]:
+        if value is not None and not isinstance(value, dict):
+            raise TypeError("expected a mapping")
+        return value or {}
+
+    meta = mapping(obj.get("metadata"))
+    for value in (obj.get("kind"), obj.get("apiVersion", "v1"), meta.get("name")):
+        if not isinstance(value, str):
+            raise TypeError("expected text")
+    if not isinstance(meta.get("namespace"), (str, type(None))):
+        raise TypeError("expected text")
+    mapping(meta.get("labels"))
+    if obj["kind"] in WORKLOAD_KINDS | {"Service", "Gateway"}:  # custom kinds may shape these fields as they like
+        spec = mapping(obj.get("spec"))
+        mapping(mapping(spec.get("selector")).get("matchLabels"))
+        if "template" in spec:
+            pod_meta = mapping(spec["template"] or {}).get("metadata")
+            if not spec["template"] or (pod_meta is None and "metadata" in spec["template"]):
+                raise TypeError("empty pod template")
+            mapping(mapping(pod_meta).get("labels"))
+
+
+def usable_objects(raw: Any) -> List[Dict[str, Any]]:
+    """Redacted objects that can be graphed. Anything left out is reported, so a gap never looks like absence."""
+    kept: List[Dict[str, Any]] = []
+    for i, obj in enumerate(raw if isinstance(raw, list) else []):
+        try:
+            clean = redact(obj)
+            _check_shape(clean)
+            leaks = scan_for_secrets(clean)
+            if not leaks:
+                build_graphify_k8s_graph([clean])  # one malformed object must not abort the whole graph
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
+            print(f"Warning: skipped malformed object #{i}: {type(exc).__name__}", file=sys.stderr)
+            continue
+        if leaks:
+            print(f"Warning: Redaction scan flagged object {clean.get('kind')}: {leaks}", file=sys.stderr)
+            continue
+        kept.append(clean)
+    return kept
 
 
 def _bridge_properties(kind: str, obj: Dict[str, Any]) -> Dict[str, Any]:
@@ -914,8 +963,6 @@ def build_domain_hyperedges(graph: Dict[str, Any], doc_dirs: Optional[List[str]]
 def _parse_manifest_targets(file_path: Path) -> List[str]:
     """Extracts canonical k8s node IDs defined in a YAML manifest file (skips unrendered Helm templates)."""
     try:
-        import yaml
-
         text = file_path.read_text(encoding="utf-8")
     except Exception:
         return []
@@ -923,7 +970,7 @@ def _parse_manifest_targets(file_path: Path) -> List[str]:
         return []
     targets: List[str] = []
     try:
-        for doc in yaml.safe_load_all(text):
+        for doc in yaml_documents(text):
             if not isinstance(doc, dict):
                 continue
             items = doc.get("items", []) if doc.get("kind", "").endswith("List") else [doc]
@@ -1279,7 +1326,7 @@ def main():
     if args.live_k8s:
         raw = json.loads(Path(args.live_k8s).read_text(encoding="utf-8"))
         items = raw.get("items", []) if isinstance(raw, dict) else raw
-        objects = [redact(o) for o in items if not scan_for_secrets(redact(o))]
+        objects = usable_objects(items)
     else:
         target_desc = "all namespaces" if args.all_namespaces else f"namespace '{args.namespace}'"
         print(f"[*] Querying Kubernetes API for {target_desc}...")

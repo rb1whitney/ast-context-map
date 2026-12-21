@@ -19,7 +19,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from safe_io import git_argv, readable  # noqa: E402
+from safe_io import git_argv, git_env, readable  # noqa: E402
 
 ALL_REPOS = [
     "adk-python",
@@ -66,9 +66,10 @@ MAX_FILES = 3000
 def manifests(root: Path, repo: str) -> list[str]:
     spec = [f"*{m}" for m in MANIFESTS]
     out = subprocess.run(
-        [*git_argv(root / repo), "ls-files", "--", *spec], capture_output=True, text=True, check=True
-    ).stdout.split()
-    return [p for p in out if not SKIP.search(p) and readable(root / repo / p, root / repo)][:MAX_FILES]
+        [*git_argv(root / repo), "ls-files", "-z", "--", *spec],
+        capture_output=True, text=True, check=True, env=git_env(),
+    ).stdout.split("\0")  # fmt: skip
+    return [p for p in out if p and not SKIP.search(p) and readable(root / repo / p, root / repo)][:MAX_FILES]
 
 
 def norm(name: str) -> str:
@@ -80,7 +81,7 @@ def parse_pom(text: str):
     if "<!DOCTYPE" in text or "<!ENTITY" in text:  # a pom needs neither, and both enable entity expansion
         return own, deps
     try:
-        text = re.sub(r"<\?xml[^>]*\?>", "", text)
+        text = re.sub(r"<\?xml[^<>]*\?>", "", text)
         text = re.sub(r"\s(xmlns(:\w+)?|xsi:\w+)=\"[^\"]*\"", "", text)
         root = ET.fromstring(text)  # nosec B314 - DOCTYPE and ENTITY are refused above
     except ET.ParseError:
@@ -101,8 +102,9 @@ def parse_gomod(text: str):
     m = re.search(r"^module\s+(\S+)", text, re.M)
     if m:
         own.add(m.group(1))
-    for line in re.findall(r"^\s*(?:require\s+)?([\w.\-]+\.[\w.\-]+/\S+)\s+v[\w.\-+]+", text, re.M):
-        deps.add(line)
+    for host, path in re.findall(r"^[ \t]*(?:require[ \t]+)?([\w.\-]+)(/\S+)[ \t]+v[\w.\-+]+", text, re.M):
+        if "." in host.strip("."):
+            deps.add(host + path)
     return own, deps
 
 
@@ -111,9 +113,11 @@ def parse_pyproject(text: str):
     m = re.search(r"^\[project\][^\[]*?^name\s*=\s*[\"']([^\"']+)", text, re.M | re.S)
     if m:
         own.add(norm(m.group(1)))
-    for block in re.findall(r"dependencies\s*=\s*\[(.*?)\]", text, re.S):
-        for name in re.findall(r"[\"']([A-Za-z0-9_.\-]+)", block):
+    opener, pos = re.compile(r"dependencies\s*=\s*\["), 0
+    while (m := opener.search(text, pos)) and (end := text.find("]", m.end())) >= 0:
+        for name in re.findall(r"[\"']([A-Za-z0-9_.\-]+)", text[m.end() : end]):
             deps.add(norm(name))
+        pos = end + 1
     return own, deps
 
 
@@ -123,13 +127,14 @@ def parse_bazel_gradle(text: str):
     if m:
         own.add(norm(m.group(1)))
     deps |= {norm(x) for x in re.findall(r"bazel_dep\(\s*name\s*=\s*\"([^\"]+)\"", text)}
-    for g, a in re.findall(r"[\"']([A-Za-z][\w.\-]*\.[\w.\-]+):([\w.\-]+)(?::[^\"']*)?[\"']", text):
-        deps.add(f"{g}:{a}")
+    for g, a in re.findall(r"[\"']([A-Za-z][\w.\-]*):([\w.\-]+)(?::[^\"']*)?[\"']", text):
+        if "." in g[:-1]:
+            deps.add(f"{g}:{a}")
     return own, deps
 
 
 def parse_cmake(text: str):
-    own = {norm(x) for x in re.findall(r"^\s*project\(\s*([\w\-]+)", text, re.M | re.I)}
+    own = {norm(x) for x in re.findall(r"^[ \t]*project\(\s*([\w\-]+)", text, re.M | re.I)}
     deps = {norm(x) for x in re.findall(r"find_package\(\s*([\w\-]+)", text, re.I)}
     deps |= {norm(x) for x in re.findall(r"FetchContent_Declare\(\s*([\w\-]+)", text, re.I)}
     return own, deps
@@ -147,12 +152,14 @@ def parse_requirements(text: str):
 def parse_package_json(text: str):
     try:
         d = json.loads(text)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
+        return set(), set()
+    if not isinstance(d, dict):
         return set(), set()
     own = {d["name"]} if isinstance(d.get("name"), str) else set()
     deps = set()
     for key in ("dependencies", "devDependencies", "peerDependencies"):
-        deps |= set((d.get(key) or {}))
+        deps |= set(d[key]) if isinstance(d.get(key), dict) else set()
     return own, deps
 
 

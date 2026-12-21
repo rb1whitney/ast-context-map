@@ -308,11 +308,11 @@ def validate_policies_with_ast_grep(policies: List[Dict[str, Any]]) -> Tuple[Lis
         # First try batch validation (fast path)
         rules_dir = troot / "rules"
         rules_dir.mkdir()
-        for pol in policies:
+        for i, pol in enumerate(policies):  # number the files: a policy id must not choose a path
             rdoc = {"id": pol["id"], "language": pol["language"], "rule": pol["rule"]}
             if pol.get("constraints"):
                 rdoc["constraints"] = pol["constraints"]
-            (rules_dir / f"{pol['id']}.yml").write_text(yaml.safe_dump(rdoc, sort_keys=False), encoding="utf-8")
+            (rules_dir / f"{i}.yml").write_text(yaml.safe_dump(rdoc, sort_keys=False), encoding="utf-8")
         sg_cfg = troot / "sgconfig.yml"
         sg_cfg.write_text("ruleDirs:\n  - rules\n", encoding="utf-8")
 
@@ -328,8 +328,8 @@ def validate_policies_with_ast_grep(policies: List[Dict[str, Any]]) -> Tuple[Lis
         # If batch had a bad rule, isolate individually
         valid: List[Dict[str, Any]] = []
         quarantined: List[str] = []
-        for pol in policies:
-            single_dir = troot / f"single_{pol['id']}"
+        for i, pol in enumerate(policies):
+            single_dir = troot / f"single_{i}"
             single_dir.mkdir(exist_ok=True)
             rfile = single_dir / "rule.yml"
             rdoc = {"id": pol["id"], "language": pol["language"], "rule": pol["rule"]}

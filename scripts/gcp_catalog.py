@@ -11,13 +11,15 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import os
 import re
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from k8s_graphify_extract import SecretLeakError, write_graph_atomic  # noqa: E402
+from safe_io import clean_tree, md_cell, write_atomic  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger("gcp_catalog")
@@ -64,7 +66,7 @@ def redact_asset(obj: Any) -> Any:
 
 def _run_gcloud(args: Sequence[str]) -> Any:
     cmd = ["gcloud", *args, "--format=json"]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=600)
     if proc.returncode != 0:
         raise RuntimeError(f"{' '.join(cmd)} failed: {proc.stderr.strip()}")
     return json.loads(proc.stdout or "[]")
@@ -338,21 +340,6 @@ def merge_with_graphify(gcp_graph: Dict[str, Any], base_path: Path) -> Dict[str,
     }
 
 
-def write_graph_atomic(path: Path, payload: Dict[str, Any]) -> None:
-    """Write JSON atomically with 0600 permissions."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".gcp_catalog_", suffix=".tmp", dir=str(path.parent))
-    try:
-        os.chmod(tmp_name, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2)
-        os.replace(tmp_name, path)
-    except Exception:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
-
-
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="GCP Cloud Asset Inventory catalog & Graphify builder")
     parser.add_argument("--project", required=True, help="Target GCP Project ID")
@@ -379,6 +366,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     graph = build_graphify(assets, iam_policies, project_id=args.project)
     if args.merge_with:
         graph = merge_with_graphify(graph, args.merge_with)
+    graph = clean_tree(graph)
 
     if args.format == "markdown":
         lines = [
@@ -388,11 +376,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "",
         ]
         for n in sorted(graph["nodes"], key=lambda x: x["id"])[:60]:
-            lines.append(f"- `{n['id']}` ({n.get('properties', {}).get('location', 'global')})")
+            lines.append(f"- `{md_cell(n['id'])}` ({md_cell(n.get('properties', {}).get('location', 'global'))})")
         output_text = "\n".join(lines)
         if args.out:
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(output_text, encoding="utf-8")
+            write_atomic(args.out, output_text, mode=0o600)
         else:
             print(output_text)
         return 0
@@ -406,4 +393,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        logger.error("unexpected input shape: %s: %s", type(exc).__name__, exc)
+        sys.exit(2)
+    except (RuntimeError, OSError, subprocess.SubprocessError, SecretLeakError) as exc:
+        logger.error("%s", exc)
+        sys.exit(2)

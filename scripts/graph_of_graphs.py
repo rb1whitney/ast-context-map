@@ -26,6 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import manifest_deps  # noqa: E402
+from safe_io import write_atomic  # noqa: E402
 
 STORED_COMMUNITIES = 60
 
@@ -181,7 +182,7 @@ def main() -> None:
         if not specs:
             sys.exit("give --graph NAME=PATH or --graphs-dir with --repos")
         gog = build(specs, a.clones)
-        Path(a.out).write_text(json.dumps(gog))
+        write_atomic(a.out, json.dumps(gog))
         print(f"wrote {a.out}: {len(gog['repos'])} repositories, {len(gog['dependencies'])} declared dependencies")
         return
     gog = json.loads(Path(a.gog).read_text())

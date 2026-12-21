@@ -12,7 +12,17 @@ from tree_sitter import Parser
 from tree_sitter_languages import get_language
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from safe_io import clean_text, clean_tree, git_argv, is_secret, readable, write_atomic  # noqa: E402
+from safe_io import (  # noqa: E402
+    clean_text,
+    clean_tree,
+    git_argv,
+    git_env,
+    is_secret,
+    readable,
+    well_formed_graph,
+    write_atomic,
+)
+from safe_parse import SMALL_BYTES, parse_is_safe  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger("graph_builder")
@@ -90,7 +100,7 @@ class GraphBuilder:
         for f in files:
             if SKIP_DIRS.intersection(f.relative_to(self.root_dir).parts[:-1]):
                 continue
-            if readable(f, self.root_dir):
+            if readable(f, self.root_dir) and self._parses(f):
                 allowed.append(f)
             elif f.suffix.lower() in SOURCE_SUFFIXES:
                 self.skipped_files.append(clean_text(f.relative_to(self.root_dir)))
@@ -133,6 +143,14 @@ class GraphBuilder:
             "stats": self.stats,
             "skipped_files": self.skipped_files,
         }
+
+    @staticmethod
+    def _parses(path: Path) -> bool:
+        lang = {".java": "java", ".tf": "hcl", ".hcl": "hcl", ".go": "go", ".py": "python"}.get(path.suffix.lower())
+        try:
+            return not lang or path.stat().st_size < SMALL_BYTES or parse_is_safe(lang, path.read_bytes())
+        except OSError:
+            return False
 
     # --- Go: package-level graph (nodes = directories, edges = in-repo imports) ----
     # Import paths resolve through every go.mod found (root + staging modules), longest
@@ -193,7 +211,7 @@ class GraphBuilder:
             node["files"] += 1
             for child in root.children:
                 if child.type == "package_clause" and not node["package"]:
-                    node["package"] = self._txt(child, src).split(None, 1)[1].strip()
+                    node["package"] = self._txt(child, src).strip().partition(" ")[2].strip()
             for n, tag in type_q.captures(root):
                 if tag == "name":
                     name, kind = self._txt(n, src), None
@@ -1118,11 +1136,12 @@ class GraphBuilder:
                 continue
             seen.add(mj)
             try:
-                mods = json.loads(mj.read_text(encoding="utf-8")).get("Modules", [])
-            except (OSError, ValueError):
+                doc = json.loads(mj.read_text(encoding="utf-8"))
+            except (OSError, ValueError, RecursionError):
                 continue
-            for m in mods:
-                key = m.get("Key")
+            mods = doc.get("Modules") if isinstance(doc, dict) else None
+            for m in mods if isinstance(mods, list) else []:
+                key = m.get("Key") if isinstance(m, dict) else None
                 if not key:
                     continue
                 node = self.symbol_table.get(f"module:{key}")
@@ -1140,10 +1159,10 @@ class GraphBuilder:
             return
         rel = str(path.relative_to(self.root_dir))
         for i, raw in enumerate(lines, 1):
-            m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(.+?)\s*$", raw)
+            m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(\S.*)$", raw)
             if not m:
                 continue
-            key, val = m.group(1), m.group(2)
+            key, val = m.group(1), m.group(2).rstrip()
             if is_secret(key, val):
                 val = "[REDACTED]"
             nid = f"tfvar:{rel}:{key}"
@@ -1328,6 +1347,7 @@ def mine_git_cochanges(
          "--pretty=format:COMMIT:%H"],
         capture_output=True,
         text=True,
+        env=git_env(),
     )
     if res.returncode != 0 or not res.stdout:
         return []
@@ -1548,6 +1568,7 @@ def to_graphify(graph: Dict[str, Any], name: str = "code-map-ast-graph") -> Dict
 
 def from_graphify(g_graph: Dict[str, Any]) -> Dict[str, Any]:
     """Normalize a Graphify node_link_data JSON into GraphBuilder/SemanticQuery {nodes: dict, edges: list}."""
+    g_graph = well_formed_graph(g_graph)
     if isinstance(g_graph.get("nodes"), dict) and "edges" in g_graph:
         return g_graph
     nodes: Dict[str, Dict[str, Any]] = {}
