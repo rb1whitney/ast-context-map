@@ -130,5 +130,41 @@ class EdgeTests(unittest.TestCase):
         self.assertNotIn("cloud-boot-db", Path(kg.__file__).read_text())
 
 
+class ExternalSecretAndImageTests(unittest.TestCase):
+    def test_external_secret_links_target_secret_and_records_remote_keys(self) -> None:
+        es = {"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret", "metadata": meta("app-es"),
+              "spec": {"target": {"name": "app-secret"}, "data": [
+                  {"secretKey": "A", "remoteRef": {"key": "proj/dev/app"}},
+                  {"secretKey": "B", "remoteRef": {"key": "proj/dev/app"}}],
+                  "dataFrom": [{"extract": {"key": "proj/dev/shared"}}]}}
+        g = kg.build_graphify_k8s_graph([es])
+        nodes = {n["id"]: n for n in g["nodes"]}
+        es_id = f"k8s:external-secrets.io/ExternalSecret/{NS}/app-es"
+        self.assertEqual(nodes[es_id]["properties"]["remoteKeys"], ["proj/dev/app", "proj/dev/shared"])
+        self.assertIn((f"k8s:core/Secret/{NS}/app-secret", "synced-by", es_id),
+                      {(e["source"], e["relation"], e["target"]) for e in g["links"]})
+
+    def test_workload_images_are_recorded(self) -> None:
+        dep = {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": meta("web"),
+               "spec": {"template": {"spec": {"containers": [{"name": "web", "image": "reg/web:v1"}]}}}}
+        g = kg.build_graphify_k8s_graph([dep])
+        node = next(n for n in g["nodes"] if n["id"] == f"k8s:apps/Deployment/{NS}/web")
+        self.assertEqual(node["properties"]["images"], ["reg/web:v1"])
+
+
+class GatewayCertificateTests(unittest.TestCase):
+    def test_gateway_credential_resolves_in_the_gateway_workload_namespace(self) -> None:
+        dep = {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": meta("gw", "istio-system"),
+               "spec": {"template": {"metadata": {"labels": {"istio": "gateway"}}, "spec": {"containers": []}}}}
+        gateway = {"apiVersion": "networking.istio.io/v1", "kind": "Gateway", "metadata": meta("edge"),
+                   "spec": {"selector": {"istio": "gateway"},
+                            "servers": [{"port": {"number": 443},
+                                         "tls": {"mode": "SIMPLE", "credentialName": "gateway-tls"}}]}}
+        g = kg.build_graphify_k8s_graph([dep, gateway])
+        self.assertIn((f"k8s:networking.istio.io/Gateway/{NS}/edge", "references-secret",
+                       "k8s:core/Secret/istio-system/gateway-tls"),
+                      {(e["source"], e["relation"], e["target"]) for e in g["links"]})
+
+
 if __name__ == "__main__":
     unittest.main()

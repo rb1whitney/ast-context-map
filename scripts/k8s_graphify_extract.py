@@ -308,6 +308,20 @@ def fetch_cluster_resources(
     return clean_objects
 
 
+def _bridge_properties(kind: str, obj: Dict[str, Any]) -> Dict[str, Any]:
+    """Names that cloud catalogs join on: ExternalSecret remote keys and workload images."""
+    spec = obj.get("spec") or {}
+    if kind == "ExternalSecret":
+        keys = {(d.get("remoteRef") or {}).get("key") for d in spec.get("data") or []}
+        keys |= {(d.get("extract") or {}).get("key") for d in spec.get("dataFrom") or []}
+        return {"remoteKeys": sorted(k for k in keys if k)} if any(keys) else {}
+    if kind in ("Deployment", "StatefulSet", "DaemonSet"):
+        pod = (spec.get("template") or {}).get("spec") or {}
+        images = {c.get("image") for c in [*(pod.get("containers") or []), *(pod.get("initContainers") or [])]}
+        return {"images": sorted(i for i in images if i)} if any(images) else {}
+    return {}
+
+
 def canonical_node_id(api_version: str, kind: str, namespace: Optional[str], name: str) -> str:
     group = "core"
     if "/" in api_version:
@@ -451,6 +465,7 @@ def build_graphify_k8s_graph(objects: List[Dict[str, Any]], repo_dir: Optional[s
                 "name": name,
                 "status": status_summary,
                 **pod_extra,
+                **_bridge_properties(kind, obj),
             },
         }
 
@@ -557,6 +572,20 @@ def build_graphify_k8s_graph(objects: List[Dict[str, Any]], repo_dir: Optional[s
                 sec_id = canonical_node_id("v1", "Secret", sec_ns, v)
                 ensure_phantom_node(sec_id, "Secret", sec_ns, v, community=10, referrer=src_id)
                 add_link(src_id, "references-secret", sec_id)
+
+    # ExternalSecret -> the Kubernetes Secret it writes, so impact can walk back to the remote store
+    for obj in objects:
+        if obj.get("kind") != "ExternalSecret":
+            continue
+        md = obj.get("metadata") or {}
+        ns, name = md.get("namespace") or "default", md.get("name")
+        if not name:
+            continue
+        es_id = canonical_node_id(obj.get("apiVersion", "external-secrets.io/v1"), "ExternalSecret", ns, name)
+        target = ((obj.get("spec") or {}).get("target") or {}).get("name") or name
+        sec_id = canonical_node_id("v1", "Secret", ns, target)
+        ensure_phantom_node(sec_id, "Secret", ns, target, community=10, referrer=es_id)
+        add_link(sec_id, "synced-by", es_id)
 
     # 4. Postgres CRD -> StatefulSet / Service
     for pg in postgres_clusters:
@@ -671,6 +700,27 @@ def build_graphify_k8s_graph(objects: List[Dict[str, Any]], repo_dir: Optional[s
                 svc_id = canonical_node_id("v1", "Service", svc.get("namespace"), svc["name"])
                 ensure_phantom_node(svc_id, "Service", svc.get("namespace"), svc["name"], community=14, referrer=wh_id)
                 add_link(wh_id, "intercepts-workloads", svc_id)
+
+    # Istio Gateway -> TLS Secret. credentialName is read in the gateway workload's namespace, not the Gateway's.
+    for obj in objects:
+        spec = obj.get("spec") or {}
+        if obj.get("kind") != "Gateway" or not str(obj.get("apiVersion", "")).startswith("networking.istio.io/"):
+            continue
+        om = obj.get("metadata") or {}
+        credentials = {(s.get("tls") or {}).get("credentialName") for s in spec.get("servers") or []}
+        namespaces = {
+            (w.get("metadata") or {}).get("namespace")
+            for w in objects
+            if w.get("kind") in ("Deployment", "DaemonSet")
+            and labels_match(spec.get("selector") or {},
+                             (((w.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("labels") or {})
+        }
+        gw_id = canonical_node_id(obj["apiVersion"], "Gateway", om.get("namespace"), om.get("name", ""))
+        for credential in sorted(c for c in credentials if c):
+            for sec_ns in sorted(n for n in namespaces if n):
+                sec_id = canonical_node_id("v1", "Secret", sec_ns, credential)
+                ensure_phantom_node(sec_id, "Secret", sec_ns, credential, community=10, referrer=gw_id)
+                add_link(gw_id, "references-secret", sec_id)
 
     # 6e. Service mesh / Gateway API -> Service
     for obj in objects:
