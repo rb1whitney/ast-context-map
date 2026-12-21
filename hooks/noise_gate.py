@@ -36,9 +36,10 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+SCRIPTS = HERE if (HERE / "semantic_query.py").exists() else HERE.parent / "scripts"
 DEFAULT_HINT = (
-    f'python3 {HERE}/semantic_query.py --graph <graph.json> find-usages <name> (who uses a symbol) or '
-    f'python3 {HERE}/auto_context.py "<task>" --src <dir> --max-tokens 8000 (a multi-file task)'
+    f'python3 {SCRIPTS}/semantic_query.py --graph <graph.json> find-usages <name> (who uses a symbol) or '
+    f'python3 {SCRIPTS}/auto_context.py "<task>" --src <dir> --max-tokens 8000 (a multi-file task)'
 )
 
 # Repository config can name programs for git to run; this hook runs git on every search, so switch them off.
@@ -74,15 +75,20 @@ def pattern_of(tool: str, args: dict) -> str | None:
     return args_left[lead] if len(args_left) > lead else None
 
 
+def _git_env() -> dict:
+    """A partial clone names the program that fetches its missing objects; reading must not start it."""
+    return {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "none"}
+
+
 def count_hits(repo: str, pattern: str, glob: str, timeout: float = 8.0) -> int:
     for flag in ("-E", "-F"):
         proc = subprocess.run(
-            ["git", *GIT_HARDENING, "-C", repo, "grep", "--no-textconv", "-l", flag, "-e", pattern,
+            ["git", *GIT_HARDENING, "-C", repo, "grep", "--no-textconv", "-lz", flag, "-e", pattern,
              *(["--", glob] if glob else [])],
-            capture_output=True, text=True, timeout=timeout,
+            capture_output=True, text=True, timeout=timeout, env=_git_env(),
         )  # fmt: skip
         if proc.returncode in (0, 1):
-            return len(proc.stdout.split())
+            return proc.stdout.count("\0")
     return 0  # an unreadable pattern is not evidence of noise
 
 
@@ -123,7 +129,7 @@ def decide(payload: dict, env=os.environ) -> tuple[bool, str, str]:
 def _git_root(payload: dict) -> str:
     cwd = payload.get("cwd") or ((payload.get("workspacePaths") or [None])[0]) or os.getcwd()
     cmd = ["git", *GIT_HARDENING, "-C", str(cwd), "rev-parse", "--show-toplevel"]
-    out = subprocess.run(cmd, capture_output=True, text=True)
+    out = subprocess.run(cmd, capture_output=True, text=True, timeout=8.0, env=_git_env())
     return out.stdout.strip() or str(cwd)
 
 

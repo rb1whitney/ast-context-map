@@ -4,9 +4,10 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Iterable, List, Optional, Union
+from typing import Any, Dict, Iterable, List, Optional, Union
 
 MAX_SOURCE_BYTES = 5 * 1024 * 1024
 MAX_YAML_NODES = 1_000_000  # large CRD bundles are legitimate; alias bombs are far past this
@@ -20,7 +21,7 @@ _SECRET_WORDS = {"secret", "secrets", "password", "passwd", "pass", "pwd", "toke
 _SECRET_PART = re.compile(r"(?i)secret|passw|token|credential|api_?key|private_?key|conn(ection)?_?str")
 _SECRET_VALUE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY|\beyJ[\w-]{8,}\.[\w-]{8,}\.|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_\w{30,}"
-    r"|://[^/\s:@]+:[^/\s@]+@|(?i:passw\w*|pwd|token|secret|api[-_]?key)[\w-]*\s*[=:]\s*[^\s=:]"
+    r"|://[^/\s:@]+:[^/\s@]+@|(?i:passw|pwd|token|secret|api[-_]?key)[\w-]{0,200}\s*[=:]\s*[^\s=:]"
     r"|^[\"']?(?=[A-Za-z0-9+/]*\d)(?=[A-Za-z0-9+/]*[A-Z])[A-Za-z0-9+/]{40,}={0,2}[\"']?$"
 )
 
@@ -35,6 +36,11 @@ AST_GREP_SCAN_ALL = [
 
 def git_argv(repo: Any) -> List[str]:
     return ["git", *_GIT_HARDENING, "-C", str(repo)]
+
+
+def git_env() -> Dict[str, str]:
+    """Reading a partial clone can fetch missing objects, and the repository chooses the program that does it."""
+    return {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "none"}
 
 
 def clean_text(value: Any, limit: int = 2000) -> str:
@@ -55,6 +61,51 @@ def clean_tree(value: Any) -> Any:
     if isinstance(value, list):
         return [clean_tree(v) for v in value]
     return value
+
+
+def well_formed_graph(raw: Any) -> Dict[str, Any]:
+    """A loaded graph without the entries that queries cannot read; says how many were left out."""
+    if not isinstance(raw, dict):
+        raise ValueError("graph file must hold a JSON object")
+
+    def texts(item: Any, *keys: str) -> bool:
+        return isinstance(item, dict) and all(isinstance(item.get(k), (str, type(None))) for k in keys)
+
+    def number(value: Any) -> bool:
+        return isinstance(value, (int, float))
+
+    def node_ok(n: Any) -> bool:
+        props = n.get("properties") if isinstance(n, dict) else None
+        return (
+            texts(n, "id", "file", "type", "file_type", "source_file")
+            and (props is None or texts(props, "file", "type", "source_file"))
+        )  # fmt: skip
+
+    def edge_ok(e: Any) -> bool:
+        return (
+            texts(e, "from", "to", "source", "target", "type", "relation", "file")
+            and bool(e.get("from") or e.get("source"))
+            and bool(e.get("to") or e.get("target"))
+            and all(number(e.get(k, 1.0)) for k in ("weight", "confidence_score"))
+        )
+
+    out, dropped = dict(raw), 0
+    nodes = raw.get("nodes")
+    if isinstance(nodes, dict):
+        out["nodes"] = {k: v for k, v in nodes.items() if node_ok(v)}
+    else:
+        out["nodes"] = [n for n in nodes if node_ok(n)] if isinstance(nodes, list) else []
+    dropped += len(nodes or []) - len(out["nodes"]) if isinstance(nodes, (dict, list)) else 0
+    for key in ("edges", "links"):
+        if key in raw:
+            items = raw[key] if isinstance(raw[key], list) else []
+            out[key] = [e for e in items if edge_ok(e)]
+            dropped += len(items) - len(out[key])
+    if not isinstance(raw.get("graph", {}), dict):
+        out["graph"] = {}
+    if dropped:
+        print(f"Warning: ignored {dropped} malformed graph entries", file=sys.stderr)
+    return out
 
 
 def inside(path: Any, roots: Iterable[Any]) -> bool:
@@ -83,9 +134,21 @@ def is_secret(name: str, value: Any) -> bool:
 
 
 def has_local_filters(repo: Any) -> bool:
-    """A checkout's own filter programs run during `git diff`, and git has no switch to turn them off."""
-    found = subprocess.run([*git_argv(repo), "config", "--local", "--get-regexp", r"^filter\."], capture_output=True)
-    return found.returncode == 0 and bool(found.stdout.strip())
+    """A checkout's own filter programs run during `git diff`, and git has no switch to turn them off.
+
+    All scopes are read, because `--local` alone skips included files and per-worktree config. Filters from the
+    user's own global or system config (git-lfs) are fine."""
+    found = subprocess.run(
+        [*git_argv(repo), "config", "--includes", "--show-scope", "--name-only", "-z", "--get-regexp", r"^filter\."],
+        capture_output=True, text=True,
+    )  # fmt: skip
+    if found.returncode == 1:  # no match
+        return False
+    return found.returncode != 0 or bool({"local", "worktree"} & set(found.stdout.split("\0")[::2]))
+
+
+def has_secret_value(value: str) -> bool:
+    return bool(_SECRET_VALUE.search(value))
 
 
 def write_atomic(path: Any, text: Union[str, Iterable[str]], mode: Optional[int] = None) -> None:

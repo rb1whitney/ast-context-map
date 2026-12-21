@@ -6,6 +6,9 @@ from typing import Any, Dict, List
 
 import tree_sitter
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from safe_parse import parse_is_safe  # noqa: E402
+
 # Production logging setup
 logger = logging.getLogger('universal-skeleton')
 logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s', stream=sys.stderr)
@@ -108,6 +111,8 @@ def index_file(path: str) -> str:
         raise FileTooLarge(f"File {path} exceeds size limit.")
 
     source = path_obj.read_bytes()
+    if not parse_is_safe(lang_name, source):
+        raise ParseFailed(f"The parser cannot handle {path}")
     lang = get_ts_language(lang_name)
     parser = tree_sitter.Parser()
     parser.set_language(lang)

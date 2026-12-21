@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from safe_io import clean_tree, git_argv, has_local_filters  # noqa: E402
+from safe_io import clean_tree, git_argv, git_env, has_local_filters, well_formed_graph  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger("semantic_query")
@@ -47,6 +47,7 @@ def _has_escaped_control(text: str) -> bool:
 
 def _normalize_graph_schema(raw: Dict[str, Any]) -> Dict[str, Any]:
     """Accept both skill-code-map {nodes: dict, edges: list} and Graphify {nodes: list, links: list}."""
+    raw = well_formed_graph(raw)
     if isinstance(raw.get("nodes"), dict) and "edges" in raw:
         return raw
     nodes: Dict[str, Dict[str, Any]] = {}
@@ -89,7 +90,8 @@ def diff_command(ref: str, repo: str = ".") -> List[str]:
         raise ValueError(f"not a git ref: {ref}")
     if has_local_filters(repo):
         raise ValueError("refusing git diff: this checkout configures filter programs; use --diff-file")
-    return [*git_argv(repo), "diff", "--no-ext-diff", "--no-textconv", "--end-of-options", ref]
+    return [*git_argv(repo), "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all",
+            "--end-of-options", ref]
 
 
 class SemanticQuery:
@@ -711,7 +713,7 @@ def main() -> None:
     elif args.command == "diff-impact":
         import subprocess
 
-        res = subprocess.run(diff_command(args.git_ref), capture_output=True, text=True)
+        res = subprocess.run(diff_command(args.git_ref), capture_output=True, text=True, env=git_env())
         print(json.dumps(query.diff_impact(res.stdout), indent=2))
     else:
         parser.print_help()

@@ -15,6 +15,7 @@ Exit codes (mirror `graphify query`): 0 answer, 3 ambiguous (candidates listed),
 
 import argparse
 import gzip
+import io
 import json
 import math
 import os
@@ -27,7 +28,7 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from safe_io import readable  # noqa: E402
+from safe_io import clean_tree, readable  # noqa: E402
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 STOP = set(
@@ -49,6 +50,7 @@ DEFAULT_FLOOR = 4.0
 DEFAULT_RATIO = 1.5
 README_WEIGHT = 3
 MAX_TOKENS = 4000
+MAX_GRAPH_BYTES = 1024**3  # unpacked; a small archive can expand to fill the disk
 # Words that open a how-to question but name no repo. Applied to questions only, never to the index.
 QUESTION_FILLER = set(
     (
@@ -68,7 +70,7 @@ class StoreError(Exception):
 
 
 def _check_name(value, what):
-    if not NAME_RE.match(value or ""):
+    if not isinstance(value, str) or not NAME_RE.fullmatch(value):
         raise StoreError(f"invalid {what}: {value!r} (allowed: letters, digits, . _ -)")
     return value
 
@@ -167,6 +169,7 @@ def entry_points(root):
     if readable(pj, root):
         try:
             j = json.loads(pj.read_text(errors="ignore"))
+            j = j if isinstance(j, dict) else {}
             if j.get("bin"):
                 found.append("bin " + json.dumps(j["bin"])[:80])
             if j.get("main"):
@@ -269,7 +272,9 @@ def load_catalog(store):
     cat = []
     for name in store.list("catalog"):
         if name.endswith(".json"):
-            cat.append(json.loads(store.get(f"catalog/{name}")))
+            entry = clean_tree(json.loads(store.get(f"catalog/{name}")))
+            _check_name(entry.get("repo") if isinstance(entry, dict) else None, f"repo in catalog/{name}")
+            cat.append(entry)
     return cat
 
 
@@ -362,13 +367,20 @@ def fetch_graph(store, repo, sha, cache):
     sha = _check_name(sha, "sha")
     dest = Path(cache).expanduser() / repo / sha / "graph.json"
     if not dest.is_file():
-        data = gzip.decompress(store.get(f"graphs/{repo}/{sha}/graph.json.gz"))
+        packed = store.get(f"graphs/{repo}/{sha}/graph.json.gz")
         dest.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=".tmp-")
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, dest)
+        try:
+            with os.fdopen(fd, "wb") as fh, gzip.open(io.BytesIO(packed)) as src:
+                while chunk := src.read(1 << 20):
+                    if fh.tell() + len(chunk) > MAX_GRAPH_BYTES:
+                        raise StoreError(f"graph unpacks past {MAX_GRAPH_BYTES} bytes: {repo}@{sha}")
+                    fh.write(chunk)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, dest)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
     return dest, sha
 
 
@@ -425,7 +437,7 @@ def main(argv=None):
     a = parser().parse_args(argv)
     try:
         return a.fn(a)
-    except (StoreError, OSError, ValueError, KeyError) as exc:
+    except (StoreError, OSError, EOFError, ValueError, KeyError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

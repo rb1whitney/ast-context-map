@@ -15,7 +15,8 @@ from tree_sitter import Parser
 from tree_sitter_languages import get_language
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from safe_io import clean_text, git_argv, readable, write_atomic, yaml_documents  # noqa: E402
+from safe_io import clean_text, git_argv, git_env, readable, write_atomic, yaml_documents  # noqa: E402
+from safe_parse import parse_is_safe  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger("code_mapper")
@@ -104,7 +105,9 @@ class CodeMapper:
             return False
         try:
             tracked = subprocess.run(
-                [*git_argv(self.cache_dir), "ls-files", "--error-unmatch", self.cache_file.name], capture_output=True
+                [*git_argv(self.cache_dir), "ls-files", "--error-unmatch", self.cache_file.name],
+                capture_output=True,
+                env=git_env(),
             )
         except OSError:  # no git: nothing could have been committed through it
             return True
@@ -300,6 +303,11 @@ class CodeMapper:
             parser = self.parsers.get(lang_key)
             if not parser and lang_key != "yaml":
                 self.missing_parsers.add(lang_key)
+            if parser and not parse_is_safe(lang_key, content):
+                logger.warning(f"Skipping {rel_path}: the parser cannot handle it")
+                self.parse_errors.append(rel_path)
+                self.os_cache.pop(rel_path, None)
+                return
             if parser:
                 tree = parser.parse(content)
                 if tree:

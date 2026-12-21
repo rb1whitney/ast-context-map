@@ -173,7 +173,8 @@ def load_k8s_desired(paths: Iterable[str]) -> Dict[str, Dict[str, Any]]:
         except yaml.YAMLError:
             continue
         for doc in docs:
-            items = doc.get("items", []) if isinstance(doc, dict) and doc.get("kind", "").endswith("List") else [doc]
+            items = doc.get("items", []) if isinstance(doc, dict) and str(doc.get("kind")).endswith("List") else [doc]
+            items = items if isinstance(items, list) else []
             for o in items:
                 if not (
                     isinstance(o, dict)
@@ -902,7 +903,7 @@ def _load_json(path: Optional[str]) -> Any:
 
 
 # --- Environment overlay diff (envA vs envB) ----------------------------------------------------
-_TFVAR_LINE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(.+?)\s*$")
+_TFVAR_LINE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(\S.*)$")
 
 
 def _flatten(obj: Any, prefix: str = "") -> Dict[str, Any]:
@@ -925,7 +926,7 @@ def _load_layer_file(path: Path) -> Dict[str, Any]:
     except (OSError, UnicodeDecodeError):
         return {}
     if path.suffix == ".tfvars":
-        return {m.group(1): m.group(2) for m in map(_TFVAR_LINE.match, text.splitlines()) if m}
+        return {m.group(1): m.group(2).rstrip() for m in map(_TFVAR_LINE.match, text.splitlines()) if m}
     try:
         docs = [d for d in yaml_documents(text) if d is not None]
     except yaml.YAMLError:

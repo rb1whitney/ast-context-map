@@ -25,6 +25,9 @@ from typing import Callable, List, Optional, Tuple
 from tree_sitter import Node, Parser
 from tree_sitter_languages import get_language
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from safe_parse import parse_is_safe  # noqa: E402
+
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s", stream=sys.stderr)
 logger = logging.getLogger("semantic_edit")
 
@@ -125,6 +128,8 @@ def candidates(lang: str, symbol_type: str, root: Node, src: bytes) -> List[Tupl
 
 
 def _parse(lang: str, src: bytes):
+    if not parse_is_safe(lang, src):
+        raise EditError("the parser cannot handle this file")
     parser = Parser()
     parser.set_language(get_language(lang))
     return parser.parse(src)
@@ -136,8 +141,12 @@ def plan_edit(path: str, symbol_type: str, symbol_name: str, new_content: str) -
     lang = EXTENSIONS.get(ext)
     if lang is None:
         raise EditError(f"unsupported file extension: .{ext}")
-    with open(path, "r", encoding="utf-8") as f:
+    if os.path.islink(path):  # neither write through a link nor replace it with a copy
+        raise EditError(f"{path} is a link; edit its target: {os.path.realpath(path)}")
+    with open(path, "r", encoding="utf-8", newline="") as f:  # keep the file's own line endings
         old = f.read()
+    if "\r\n" in old:
+        new_content = new_content.replace("\r\n", "\n").replace("\n", "\r\n")
     src = old.encode("utf-8")
     tree = _parse(lang, src)
 
@@ -160,7 +169,7 @@ def apply_edit(path: str, new_source: str) -> None:
     directory = os.path.dirname(os.path.abspath(path))
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".semantic_edit.")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             f.write(new_source)
         os.chmod(tmp, os.stat(path).st_mode & 0o7777)
         os.replace(tmp, path)

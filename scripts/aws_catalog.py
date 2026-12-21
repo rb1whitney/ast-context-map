@@ -13,12 +13,14 @@ import argparse
 import fnmatch
 import json
 import logging
-import os
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from k8s_graphify_extract import SecretLeakError, write_graph_atomic  # noqa: E402
+from safe_io import clean_tree  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger("aws_catalog")
@@ -490,6 +492,7 @@ def build_graphify(
                 pattern = str(pattern).removesuffix(":*")
                 if pattern == "*":
                     continue
+                pattern = pattern.replace("[", "[[]")  # IAM knows only * and ?
                 for arn, target in addressable:
                     if fnmatch.fnmatchcase(arn, pattern):
                         g.edge(source, "grants-access-to", target)
@@ -566,20 +569,6 @@ def merge_with_graphify(aws_graph: Dict[str, Any], base_path: Path) -> Dict[str,
     }
 
 
-def write_graph_atomic(path: Path, payload: Dict[str, Any]) -> None:
-    """Write JSON atomically with 0600 permissions."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".aws_catalog_", suffix=".tmp", dir=str(path.parent))
-    try:
-        os.chmod(tmp_name, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2)
-        os.replace(tmp_name, path)
-    finally:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-
-
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Read-only AWS inventory to Graphify JSON")
     parser.add_argument("--region", required=True)
@@ -607,6 +596,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     graph = build_graphify(snapshot, account_id=account_id, region=args.region, errors=errors)
     if args.merge_with:
         graph = merge_with_graphify(graph, args.merge_with)
+    graph = clean_tree(graph)
 
     if args.out:
         write_graph_atomic(args.out, graph)
@@ -619,4 +609,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        logger.error("unexpected input shape: %s: %s", type(exc).__name__, exc)
+        sys.exit(2)
+    except (RuntimeError, OSError, SecretLeakError) as exc:
+        logger.error("%s", exc)
+        sys.exit(2)
